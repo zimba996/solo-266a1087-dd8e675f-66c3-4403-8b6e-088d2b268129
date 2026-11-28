@@ -22,10 +22,15 @@ from flask import (
     stream_with_context,
 )
 
+from webapp import dial
+
 app = Flask(__name__)
 
 RELAY_STATS_URL = os.environ.get(
     "RELAY_STATS_URL", "http://relay:9090")
+# 第二跳中继的观测地址。第一跳中继把自己的出站地址报在 dial.center.local，
+# 第二跳中继在 client 侧看到的 peername 与之相同，据此关联同一条连接链。
+RELAY2_STATS_URL = os.environ.get("RELAY2_STATS_URL", "")
 MAX_EVENTS = 500
 JOBS: "dict[str, Job]" = {}
 JOBS_LOCK = threading.Lock()
@@ -46,11 +51,16 @@ class Job:
         self.started_at = time.time()
         self.ended_at: float | None = None
         self.proc: subprocess.Popen | None = None
+        # 本次试传首跳的本地地址（uploader 的 sockname）。并发试传时
+        # 只有这个地址对应的中继会话属于本任务。
+        self.client_local: str | None = None
 
     def push(self, event: dict) -> None:
         event = dict(event)
         event["t"] = round(time.time() - self.started_at, 3)
         with self.cond:
+            if event.get("type") == "connected" and event.get("local"):
+                self.client_local = event["local"]
             self.events.append(event)
             self.cond.notify_all()
 
@@ -86,6 +96,33 @@ def _run_uploader(job: Job, cmd: list[str]) -> None:
     except OSError as exc:
         job.push({"type": "error", "stage": "spawn", "message": repr(exc)})
         job.finish(1)
+
+
+def compute_dial_segments(job: Job) -> list[dict]:
+    """读取任务事件，交给 :mod:`webapp.dial` 逐段判定三段拨号结果。"""
+    with job.cond:
+        events = list(job.events)
+    return dial.compute_segments(events, RELAY_STATS_URL, RELAY2_STATS_URL,
+                                 started_at=job.started_at)
+
+
+def _dial_segments_settled(job: Job, attempts: int = 12,
+                           interval: float = 0.15) -> list[dict]:
+    """任务刚结束时等待中继把拨号/拆连收尾，短暂收敛后再给出最终结果。
+
+    上传器退出时，某一级中继可能还在拨下一跳（``unknown`` + “仍在拨号”）。
+    这里只在“仍在拨号”这类临时状态下重查，避免把瞬时状态当成最终结论。
+    """
+    segments = compute_dial_segments(job)
+    for _ in range(max(0, attempts - 1)):
+        pending = [s for s in segments
+                   if s["state"] == dial.UNKNOWN
+                   and "拨号" in (s.get("reason") or "")]
+        if not pending:
+            return segments
+        time.sleep(interval)
+        segments = compute_dial_segments(job)
+    return segments
 
 
 @app.get("/")
@@ -155,7 +192,19 @@ def get_job(job_id: str) -> Response:
         "finished": job.finished,
         "returncode": job.returncode,
         "events": events,
+        "dial_segments": compute_dial_segments(job),
     })
+
+
+@app.get("/api/jobs/<job_id>/dial")
+def get_dial(job_id: str) -> Response:
+    """逐段拨号结果：已拨通 / 拨号失败 / 未发起 / 无法确认。"""
+    job = JOBS.get(job_id)
+    if job is None:
+        return jsonify({"error": "任务不存在"}), 404
+    return jsonify({"job_id": job.id,
+                    "finished": job.finished,
+                    "segments": compute_dial_segments(job)})
 
 
 @app.get("/api/jobs/<job_id>/stream")
@@ -167,6 +216,7 @@ def stream_job(job_id: str) -> Response:
     @stream_with_context
     def generate():
         sent = 0
+        dialed_final = False
         while True:
             with job.cond:
                 events = list(job.events)
@@ -177,6 +227,11 @@ def stream_job(job_id: str) -> Response:
                 sent += 1
                 yield f"event: upload\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
             if job.finished:
+                if not dialed_final:
+                    dialed_final = True
+                    segments = _dial_segments_settled(job)
+                    yield ("event: dial\ndata: "
+                           f"{json.dumps({'segments': segments}, ensure_ascii=False)}\n\n")
                 yield (f"event: end\ndata: {json.dumps({'returncode': job.returncode})}\n\n")
                 return
             # 心跳，避免代理空闲断连。

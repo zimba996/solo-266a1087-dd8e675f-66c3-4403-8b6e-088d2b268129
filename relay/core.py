@@ -10,6 +10,9 @@
    队列到达上限即暂停读源端（TCP 背压），对端恢复读取后再继续。
 4. 任一端异常断开（RST / 未走完 FIN 流程就消失），立即释放两侧连接，
    会话标记 failed 并记录原因，供网页展示。
+5. 会话记录两侧拨号结果：门店侧拨号（client_dial）成功即记录，中心侧
+   （center_dial）成功则附带对端地址。中心拨不通时 client_dial 仍为成功，
+   即便门店侧随后被中继拆除，联调页也能据此区分“第一跳已通、第二跳失败”。
 
 实现模型：每条会话两个方向，各有一个有界 ``bytearray`` 队列和一个常驻
 pump 协程。协议回调只做入队/置位/唤醒，pump 负责写出、转达 EOF 与背压恢复，
@@ -33,12 +36,14 @@ if DEBUG:
                         format="%(asctime)s %(levelname)s %(message)s")
 
 BUF_LIMIT = int(os.environ.get("RELAY_BUF_LIMIT", str(64 * 1024)))
+# 第二跳（中继 -> 中心）拨号超时：不可达时尽快收敛为失败。
+CONNECT_TIMEOUT = float(os.environ.get("RELAY_CONNECT_TIMEOUT", "10"))
 # 每次喂给 transport.write 的最大块，避免一次性写入造成额外突发。
 WRITE_CHUNK = 32 * 1024
 # 单批 data_received 的最大字节数：与缓存上限同量级，
 # 使“队列达上限后再暂停读取”造成的单批超限不超过一个 READ_CHUNK。
 READ_CHUNK = BUF_LIMIT
-FINISHED_SESSIONS_KEPT = 20
+FINISHED_SESSIONS_KEPT = 100
 
 
 @dataclass
@@ -75,6 +80,8 @@ class RelaySide(asyncio.Protocol):
         self.session = session
         self.side_name = side_name          # "client" | "center"
         self.transport: Optional[asyncio.Transport] = None
+        self.peer: Optional[str] = None     # 本侧拨通的对端地址
+        self.local: Optional[str] = None    # 本侧拨号的本地地址
         self.reading_paused = False
         self.fully_closed = False           # 收到过 connection_lost
         self.clean_eof = False              # 先收到过 eof_received 再 lost
@@ -89,6 +96,18 @@ class RelaySide(asyncio.Protocol):
 
     def connection_made(self, transport: asyncio.Transport) -> None:
         self.transport = transport
+        # 记录拨号对端与本端地址，供联调页逐跳关联“本次试传”的连接：
+        # 下一跳中继看到的 client peer 就是本跳 center_dial 的 local 地址。
+        try:
+            peer = transport.get_extra_info("peername")
+        except (AttributeError, OSError):
+            peer = None
+        try:
+            local = transport.get_extra_info("sockname")
+        except (AttributeError, OSError):
+            local = None
+        self.peer = self._format_addr(peer)
+        self.local = self._format_addr(local)
         # 限制单次 recv 大小，使单批 data_received 不超过缓存上限量级，
         # 配合用户态有界队列把单批超限控制在一个 READ_CHUNK 内。
         try:
@@ -101,6 +120,12 @@ class RelaySide(asyncio.Protocol):
         transport.set_write_buffer_limits(
             high=BUF_LIMIT, low=BUF_LIMIT // 2)
         self.session.on_connection_made(self)
+
+    @staticmethod
+    def _format_addr(addr: object) -> Optional[str]:
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            return f"{addr[0]}:{addr[1]}"
+        return str(addr) if addr else None
 
     def backpressured(self) -> bool:
         """目的传输是否背压：传输层待写字节达到用户态上限。"""
@@ -196,6 +221,14 @@ class RelaySession:
         self.state = "connecting"      # connecting | open | closed | failed
         self.fail_reason: Optional[str] = None
         self.closed_at: Optional[float] = None
+        # 两侧拨号结果：门店侧 dial 在连接建立时即记录；中心侧 dial 只有在
+        # 第二跳真正连上后才记录，并带上对端地址。中心拨不通时即使门店侧
+        # 随后被 abort，client_dial 仍保留“已拨通”这一事实。
+        self.client_dial: Optional[dict] = None
+        self.center_dial: Optional[dict] = None
+        # 是否已向下一跳发起过拨号。用于区分“未发起”（从未拨号）与
+        # “无法确认”（拨号已发起但结果尚未落定）。
+        self.center_dial_attempted = False
         self._tasks: set[asyncio.Task] = set()
         self._finishing = False
         loop = registry.loop
@@ -209,8 +242,21 @@ class RelaySession:
 
     # ---- 生命周期 ----
     def on_connection_made(self, side: RelaySide) -> None:
-        if side.side_name == "center":
+        if side.side_name == "client":
+            if self.client_dial is None:
+                self.client_dial = {"ok": True, "peer": side.peer}
+        else:
             self.center = side
+            # 先记录拨号事实：即便会话已因其他原因失败、这条连接随后被
+            # 拆除，“第一跳至第二跳已拨通”仍然成立，联调页据此判定。
+            self.center_dial = {"ok": True, "peer": side.peer,
+                                "local": side.local}
+            if self.state in ("failed", "closed"):
+                # 迟到/已无意义的第二跳连接：立即拆除，不重新打开会话。
+                side.relay_initiated_abort = True
+                if side.transport is not None and not side.transport.is_closing():
+                    side.transport.abort()
+                return
             self.state = "open"
             # 中心拨上之前门店可能已发来数据（甚至已 half-close），唤醒 pump。
             self.wake(self.dir_client_to_center)
@@ -413,6 +459,11 @@ class RelaySession:
                 "client": self._side_snapshot(self.client),
                 "center": self._side_snapshot(self.center),
             },
+            "dial": {
+                "client": self.client_dial,
+                "center": self.center_dial,
+                "center_attempted": self.center_dial_attempted,
+            },
         }
 
     @staticmethod
@@ -421,6 +472,8 @@ class RelaySession:
             return {"connected": False}
         return {
             "connected": side.transport is not None and not side.fully_closed,
+            "peer": side.peer,
+            "local": side.local,
             "reading_paused": side.reading_paused,
             "writing_paused": side._paused_writing,
             "clean_eof": side.clean_eof,
@@ -453,13 +506,38 @@ class SessionRegistry:
             del self.finished[: -FINISHED_SESSIONS_KEPT]
 
     def stats(self) -> dict:
+        finished = list(reversed(self.finished))
         return {
             "buf_limit": BUF_LIMIT,
+            "connect_timeout": CONNECT_TIMEOUT,
             "total_sessions": self.total_sessions,
             "total_failed": self.total_failed,
             "active": [s.snapshot() for s in self.active.values()],
-            "finished": [s.snapshot() for s in reversed(self.finished)],
+            "finished": [s.snapshot() for s in finished],
         }
+
+    def find_by_client_local(self, local: Optional[str],
+                             include_active: bool = True,
+                             include_finished: bool = True) -> list[dict]:
+        """按门店本端地址查找会话：``local`` 是门店连接的 ``sockname``。
+
+        门店上传器上报自己的 ``sockname``，中继在 client 侧看到同一地址的
+        ``peername``；每一跳都用“上一跳拨号的本地地址”作为下一跳的键，
+        从而把并发试传精确归属到各自的连接链上。
+        """
+        if not local:
+            return []
+        found: list[dict] = []
+        pool = []
+        if include_active:
+            pool.extend(self.active.values())
+        if include_finished:
+            pool.extend(reversed(self.finished))
+        for session in pool:
+            side = session.client
+            if side is not None and side.peer == local:
+                found.append(session.snapshot())
+        return found
 
 
 class RelayServer:
@@ -476,15 +554,28 @@ class RelayServer:
         session = self.registry.create()
         client_side = RelaySide(session, "client")
         session.client = client_side
+        session.center_dial_attempted = True
         self.registry.loop.create_task(self._connect_center(session))
         return client_side
+
     async def _connect_center(self, session: RelaySession) -> None:
         try:
-            await self.registry.loop.create_connection(
-                lambda: RelaySide(session, "center"),
-                self.center_host, self.center_port,
+            await asyncio.wait_for(
+                self.registry.loop.create_connection(
+                    lambda: RelaySide(session, "center"),
+                    self.center_host, self.center_port,
+                ),
+                timeout=CONNECT_TIMEOUT,
             )
+        except asyncio.TimeoutError:
+            reason = (f"第二跳拨号超时（{CONNECT_TIMEOUT:g}s）："
+                      f"{self.center_host}:{self.center_port}")
+            session.center_dial = {"ok": False, "error": reason}
+            session.fail(reason)
+        except asyncio.CancelledError:
+            raise
         except OSError as exc:
-            session.fail(
-                f"无法连接中心 {self.center_host}:{self.center_port}: {exc!r}"
-            )
+            reason = (f"无法连接中心 {self.center_host}:{self.center_port}: "
+                      f"{exc!r}")
+            session.center_dial = {"ok": False, "error": reason}
+            session.fail(reason)

@@ -15,9 +15,10 @@ COPY center /app/center
 COPY webapp /app/webapp
 
 # 三个服务共用同一镜像，以不同 command 启动：
-#   relay  -> python -m relay
+#   relay  -> python -m relay   （第一跳，默认 9000/9090）
+#   relay2 -> python -m relay   （第二跳，9200/9190）
 #   center -> python -m center
 #   web    -> python -m webapp.app
-EXPOSE 8080 9000 9090 9100
+EXPOSE 8080 9000 9090 9100 9190 9200
 
 CMD ["python", "-m", "relay"]

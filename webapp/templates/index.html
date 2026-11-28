@@ -45,7 +45,22 @@
   </section>
 
   <section class="card">
-    <h2>2. 发送端实收进度与回执</h2>
+    <h2>2. 三段拨号结果</h2>
+    <p class="hint">门店 → 第一跳中继 → 第二跳中继 → 中心。每段区分
+      <strong>已拨通</strong>、<strong>拨号失败</strong>、<strong>未发起</strong>、
+      <strong>无法确认</strong>；拨号失败时显示该段实际错误。</p>
+    <table class="dial-table">
+      <thead>
+        <tr><th>段</th><th>结果</th><th>目标 / 本地地址</th><th>错误</th></tr>
+      </thead>
+      <tbody id="dial-body">
+        <tr class="dial-empty"><td colspan="4">尚未试传</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>3. 发送端实收进度与回执</h2>
     <div class="status-row">
       <span class="badge" id="job-state">空闲</span>
       <span id="job-id" class="mono"></span>
@@ -87,7 +102,7 @@
   </section>
 
   <section class="card">
-    <h2>3. 中继实时观测（每 1s 刷新）</h2>
+    <h2>4. 中继实时观测（每 1s 刷新）</h2>
     <div class="status-row">
       <span class="badge" id="relay-state">未知</span>
       <span class="small">累计会话 <span id="total-sessions">-</span>

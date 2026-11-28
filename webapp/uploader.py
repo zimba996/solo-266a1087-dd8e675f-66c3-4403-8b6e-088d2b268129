@@ -31,6 +31,12 @@ def emit(event: dict) -> None:
     sys.stdout.flush()
 
 
+def _format_addr(addr: object) -> str | None:
+    if isinstance(addr, tuple) and len(addr) >= 2:
+        return f"{addr[0]}:{addr[1]}"
+    return str(addr) if addr else None
+
+
 async def upload(args: argparse.Namespace) -> int:
     payload = builtin_log(args.size)
     local_digest = hashlib.sha256(payload).hexdigest()
@@ -43,10 +49,15 @@ async def upload(args: argparse.Namespace) -> int:
         reader, writer = await asyncio.open_connection(
             args.relay_host, args.relay_port)
     except OSError as exc:
-        emit({"type": "error", "stage": "connect", "message": repr(exc)})
+        emit({"type": "error", "stage": "connect",
+              "target": f"{args.relay_host}:{args.relay_port}",
+              "message": repr(exc)})
         emit({"type": "done", "ok": False})
         return 1
-    emit({"type": "connected"})
+    # 第一跳拨号成功：上报本端套接字地址，联调台据此在并发试传中
+    # 精确关联“本次试传”在第一级中继上的会话（对端看到的就是这个地址）。
+    local_addr = _format_addr(writer.get_extra_info("sockname"))
+    emit({"type": "connected", "local": local_addr})
 
     try:
         header = ControlHeader(

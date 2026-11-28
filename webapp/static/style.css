@@ -132,6 +132,28 @@ button:disabled { opacity: .5; cursor: wait; }
 
 .hidden { display: none; }
 
+.dial-table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+.dial-table th {
+  color: var(--muted); font-size: 12px; font-weight: 600;
+  text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line);
+}
+.dial-table td { padding: 8px; vertical-align: top; border-bottom: 1px solid #1d2639; }
+.dial-table tr:last-child td { border-bottom: 0; }
+.dial-empty td { color: var(--muted); text-align: center; }
+.dial-badge {
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.dial-ok { background: #134e2f; color: #9be7bb; }
+.dial-fail { background: #5c1a22; color: #ffb3bb; }
+.dial-none { background: var(--line); color: var(--muted); }
+.dial-unknown { background: #4a3a12; color: #ffd88a; }
+.dial-reason { color: var(--muted); font-size: 12px; margin-left: 6px; }
+.dial-error-text { color: #ffb3bb; }
+
 .event-log {
   background: #0b101c;
   border: 1px solid var(--line);

@@ -20,6 +20,7 @@ const els = {
   rSize: $("r-size"),
   errorBox: $("error-box"),
   eventLog: $("event-log"),
+  dialBody: $("dial-body"),
   relayState: $("relay-state"),
   totalSessions: $("total-sessions"),
   totalFailed: $("total-failed"),
@@ -30,6 +31,8 @@ const els = {
 let total = 0;
 let localSha = "";
 let evtSource = null;
+let dialTimer = null;
+let dialFinalSeen = false;
 
 function pct(value) {
   if (!total) return "0%";
@@ -119,7 +122,74 @@ function handleEvent(ev) {
   }
 }
 
-// 任务结束或 SSE 断开后恢复按钮。
+// 三段拨号结果的状态文案与样式。
+const DIAL_LABEL = {
+  dialed: "已拨通",
+  failed: "拨号失败",
+  not_started: "未发起",
+  unknown: "无法确认",
+};
+const DIAL_CLASS = {
+  dialed: "dial-ok",
+  failed: "dial-fail",
+  not_started: "dial-none",
+  unknown: "dial-unknown",
+};
+
+function renderDialSegments(segments, params) {
+  els.dialBody.innerHTML = "";
+  if (!segments || !segments.length) {
+    const tr = document.createElement("tr");
+    tr.className = "dial-empty";
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.textContent = params
+      ? "试传进行中，拨号结果尚未产生"
+      : "尚未试传";
+    tr.appendChild(td);
+    els.dialBody.appendChild(tr);
+    return;
+  }
+  for (const seg of segments) {
+    const tr = document.createElement("tr");
+    const name = document.createElement("td");
+    name.textContent = seg.segment;
+    const state = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = "dial-badge " + (DIAL_CLASS[seg.state] || "dial-unknown");
+    badge.textContent = DIAL_LABEL[seg.state] || seg.state;
+    state.appendChild(badge);
+    if (seg.reason) {
+      const why = document.createElement("span");
+      why.className = "dial-reason";
+      why.textContent = "（" + seg.reason + "）";
+      state.appendChild(why);
+    }
+    const addr = document.createElement("td");
+    addr.className = "mono small";
+    addr.textContent = seg.target || "—";
+    if (seg.local && seg.local !== seg.target) {
+      addr.textContent += `（本地 ${seg.local}）`;
+    }
+    const err = document.createElement("td");
+    err.className = "mono small dial-error-text";
+    err.textContent = seg.error || "—";
+    tr.append(name, state, addr, err);
+    els.dialBody.appendChild(tr);
+  }
+}
+
+async function refreshDial(jobId, params) {
+  try {
+    const resp = await fetch(`/api/jobs/${jobId}/dial`);
+    const body = await resp.json();
+    if (!resp.ok) throw new Error(body.error || "拨号结果不可用");
+    renderDialSegments(body.segments, params);
+  } catch (_err) {
+    // 单次刷新失败不影响主流程；任务结束时 SSE 还会再推一次最终结果。
+  }
+}
+
 function resetView() {
   total = 0;
   localSha = "";
@@ -130,6 +200,8 @@ function resetView() {
   els.ackFill.style.width = "0%";
   els.sendPct.textContent = "0%";
   els.ackPct.textContent = "0%";
+  els.dialBody.innerHTML =
+    '<tr class="dial-empty"><td colspan="4">试传中…</td></tr>';
   setBadge("启动中…", "run");
 }
 
@@ -139,11 +211,16 @@ els.form.addEventListener("submit", async (e) => {
     evtSource.close();
     evtSource = null;
   }
+  if (dialTimer) {
+    clearInterval(dialTimer);
+    dialTimer = null;
+  }
   resetView();
   els.runBtn.disabled = true;
 
   const data = Object.fromEntries(new FormData(els.form).entries());
   let jobId;
+  let params = null;
   try {
     const resp = await fetch("/api/jobs", {
       method: "POST",
@@ -153,6 +230,7 @@ els.form.addEventListener("submit", async (e) => {
     const body = await resp.json();
     if (!resp.ok) throw new Error(body.error || "创建任务失败");
     jobId = body.job_id;
+    params = body.params;
   } catch (err) {
     showError(err.message);
     setBadge("失败", "fail");
@@ -161,13 +239,29 @@ els.form.addEventListener("submit", async (e) => {
   }
   els.jobId.textContent = "job " + jobId;
 
+  // 拨号结果在试传过程中逐步刷新，结束后由 SSE 的 dial 事件给出最终值。
+  dialFinalSeen = false;
+  refreshDial(jobId, params);
+  dialTimer = setInterval(() => refreshDial(jobId, params), 1000);
+
   evtSource = new EventSource(`/api/jobs/${jobId}/stream`);
   evtSource.addEventListener("upload", (msg) => {
     handleEvent(JSON.parse(msg.data));
   });
+  evtSource.addEventListener("dial", (msg) => {
+    const body = JSON.parse(msg.data);
+    dialFinalSeen = true;
+    renderDialSegments(body.segments, params);
+  });
   evtSource.addEventListener("end", () => {
     evtSource.close();
     evtSource = null;
+    if (dialTimer) {
+      clearInterval(dialTimer);
+      dialTimer = null;
+    }
+    // SSE 的 dial 事件是收敛后的最终结果，优先于轮询结果。
+    if (!dialFinalSeen) refreshDial(jobId, params);
     els.runBtn.disabled = false;
   });
   evtSource.onerror = () => {
@@ -175,6 +269,10 @@ els.form.addEventListener("submit", async (e) => {
       showError("事件流连接中断");
       evtSource.close();
       evtSource = null;
+      if (dialTimer) {
+        clearInterval(dialTimer);
+        dialTimer = null;
+      }
       els.runBtn.disabled = false;
     }
   };

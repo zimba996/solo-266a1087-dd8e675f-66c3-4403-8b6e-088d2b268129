@@ -5,8 +5,9 @@
     RELAY_LISTEN_PORT   门店侧监听端口，默认 9000
     CENTER_HOST         中心地址，默认 center
     CENTER_PORT         中心端口，默认 9100
-    RELAY_STATS_PORT    观测 HTTP 端口，默认 9090（/stats、/health）
+    RELAY_STATS_PORT    观测 HTTP 端口，默认 9090（/stats、/health、/session）
     RELAY_BUF_LIMIT     每方向用户态缓存上限（字节），默认 65536
+    RELAY_CONNECT_TIMEOUT  中继 -> 中心第二跳拨号超时（秒），默认 10
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import urllib.parse
 from typing import Optional
 
 from relay.core import RelayServer, SessionRegistry
@@ -40,11 +42,21 @@ class StatsHttpProtocol(asyncio.Protocol):
         request_line = bytes(self._buffer).split(b"\r\n", 1)[0].decode(
             "ascii", "replace")
         parts = request_line.split(" ")
-        path = parts[1] if len(parts) >= 2 else "/"
+        target = parts[1] if len(parts) >= 2 else "/"
+        path, _, query = target.partition("?")
         if path == "/health":
             self._respond(200, {"status": "ok"})
         elif path == "/stats":
             self._respond(200, self.registry.stats())
+        elif path == "/session":
+            local = None
+            for pair in query.split("&"):
+                key, _, value = pair.partition("=")
+                if key == "client_local":
+                    local = urllib.parse.unquote(value)
+            sessions = self.registry.find_by_client_local(local)
+            self._respond(200, {"client_local": local,
+                                "sessions": sessions})
         else:
             self._respond(404, {"error": "not found"})
 
@@ -82,9 +94,11 @@ async def amain() -> None:
     stats_server = await loop.create_server(
         lambda: StatsHttpProtocol(registry), listen_host, stats_port)
 
-    log.info("中继监听 %s:%s，上游中心 %s:%s，stats 端口 %s，每方向缓存上限 %s",
+    log.info("中继监听 %s:%s，上游中心 %s:%s，stats 端口 %s，每方向缓存上限 %s，"
+             "第二跳拨号超时 %ss",
              listen_host, listen_port, center_host, center_port,
-             stats_port, registry.stats()["buf_limit"])
+             stats_port, registry.stats()["buf_limit"],
+             registry.stats()["connect_timeout"])
     try:
         await asyncio.gather(tcp_server.serve_forever(),
                              stats_server.serve_forever())
